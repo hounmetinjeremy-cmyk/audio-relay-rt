@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Sortie audio — Audio temps réel</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b1020; --card:#151b2e; --line:#26304a; --txt:#e8ecf7; --mut:#8b97b4; --acc:#4f8cff; --ok:#2ecc71; --err:#ff5c5c; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin:0; font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--txt); padding:16px 14px 40px; }
+  h1 { font-size:19px; margin:0 0 4px; }
+  .sub { color:var(--mut); font-size:13px; margin-bottom:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:12px; }
+  label { display:block; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin-bottom:6px; }
+  input { width:100%; background:#0e1425; color:var(--txt); border:1px solid var(--line); border-radius:10px; padding:11px 12px; font-size:15px; font-family:inherit; }
+  .row { display:flex; gap:10px; }
+  .row > div { flex:1; }
+  .field { margin-bottom:12px; }
+  button { width:100%; border:0; border-radius:12px; padding:16px; font-size:16px; font-weight:600; color:#fff; background:var(--acc); margin-top:8px; }
+  button:disabled { opacity:.45; }
+  button.ready { background:var(--ok); }
+  .status { display:flex; align-items:center; gap:8px; font-size:14px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--mut); flex:0 0 auto; }
+  .dot.on { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .dot.err { background:var(--err); }
+  .log { font:12px/1.5 ui-monospace,Menlo,monospace; color:var(--mut); max-height:120px; overflow:auto; white-space:pre-wrap; }
+  a { color:var(--acc); }
+</style>
+</head>
+<body>
+<h1>Sortie audio</h1>
+<div class="sub">Téléphone B — active le son, puis laisse l'écran ouvert.</div>
+
+<div class="card">
+  <button id="btnUnlock">Activer le son (obligatoire)</button>
+  <div class="status" style="margin-top:12px">
+    <span id="dot" class="dot"></span><span id="statusTxt">Audio verrouillé</span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="field">
+    <label for="wsUrl">Serveur WebSocket</label>
+    <input id="wsUrl" placeholder="wss://ton-app.fly.dev" />
+  </div>
+  <div class="row">
+    <div class="field">
+      <label for="roomId">Room</label>
+      <input id="roomId" placeholder="demo" />
+    </div>
+    <div class="field">
+      <label for="token">Jeton</label>
+      <input id="token" type="password" placeholder="session" />
+    </div>
+  </div>
+  <button id="btnConnect">Connecter</button>
+</div>
+
+<div class="card">
+  <div class="status" style="margin-bottom:8px"><span id="peerDot" class="dot"></span><span id="peerTxt">Contrôleur : absent</span></div>
+  <div id="log" class="log"></div>
+  <div style="margin-top:10px;font-size:13px"><a href="/">← Vue Contrôleur</a></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) || d; } catch (_) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
+};
+
+$('wsUrl').value = store.get('wsUrl', 'wss://' + location.hostname);
+$('roomId').value = store.get('roomId', 'demo');
+$('token').value = store.get('token', '');
+
+let ws = null;
+let joined = false;
+let unlocked = false;
+let retry = 0;
+let retryTimer = null;
+let manualClose = false;
+
+/* Lecture : file d'attente sequentielle */
+const audioEl = new Audio();
+audioEl.preload = 'auto';
+audioEl.setAttribute('playsinline', '');
+let queue = [];
+let playing = false;
+let currentRequest = null;
+
+function log(msg) {
+  const el = $('log');
+  el.textContent = (new Date().toLocaleTimeString() + ' ' + msg + '\n' + el.textContent).slice(0, 4000);
+}
+function setStatus(txt, cls) {
+  $('statusTxt').textContent = txt;
+  $('dot').className = 'dot' + (cls ? ' ' + cls : '');
+}
+function setPeer(hasController) {
+  $('peerTxt').textContent = 'Contrôleur : ' + (hasController ? 'connecté' : 'absent');
+  $('peerDot').className = 'dot' + (hasController ? ' on' : '');
+}
+
+function b64ToBlob(b64, mime) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime || 'audio/mpeg' });
+}
+
+function enqueue(mime, data) {
+  queue.push(b64ToBlob(data, mime));
+  if (!playing) playNext();
+}
+
+function playNext() {
+  if (queue.length === 0) { playing = false; return; }
+  playing = true;
+  const blob = queue.shift();
+  const url = URL.createObjectURL(blob);
+  audioEl.src = url;
+  const done = () => {
+    URL.revokeObjectURL(url);
+    audioEl.onended = null;
+    audioEl.onerror = null;
+    playNext();
+  };
+  audioEl.onended = done;
+  audioEl.onerror = done;
+  audioEl.play().catch(() => {
+    log('lecture bloquee — appuie sur Activer le son');
+    setStatus('Audio verrouille', 'err');
+    unlocked = false;
+    $('btnUnlock').classList.remove('ready');
+    done();
+  });
+}
+
+function flush() {
+  queue = [];
+  playing = false;
+  try { audioEl.pause(); } catch (_) {}
+  audioEl.removeAttribute('src');
+}
+
+$('btnUnlock').onclick = async () => {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new Ctx();
+    if (ctx.state === 'suspended') await ctx.resume();
+    const silent = ctx.createBufferSource();
+    silent.buffer = ctx.createBuffer(1, 1, 22050);
+    silent.connect(ctx.destination);
+    silent.start(0);
+    audioEl.load();
+    await audioEl.play().catch(() => {});
+    audioEl.pause();
+    unlocked = true;
+    $('btnUnlock').classList.add('ready');
+    $('btnUnlock').textContent = 'Son active';
+    setStatus('Audio pret', 'on');
+    log('audio debloque');
+  } catch (e) {
+    setStatus('Deblocage impossible', 'err');
+    log('unlock: ' + e.message);
+  }
+};
+
+function connect() {
+  const base = $('wsUrl').value.trim().replace(/\/$/, '');
+  if (!base) { setStatus('URL manquante', 'err'); return; }
+  manualClose = false;
+  setStatus('Connexion...');
+  try { ws = new WebSocket(base); } catch (e) { setStatus('URL invalide', 'err'); return; }
+
+  ws.onopen = () => {
+    retry = 0;
+    ws.send(JSON.stringify({
+      type: 'join',
+      roomId: $('roomId').value.trim(),
+      role: 'output',
+      token: $('token').value.trim(),
+    }));
+  };
+  ws.onmessage = (ev) => {
+    let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+    if (m.type === 'joined') {
+      joined = true;
+      setStatus(unlocked ? 'Connecte — room ' + m.roomId : 'Connecte (son a activer)', unlocked ? 'on' : '');
+      setPeer(Boolean(m.peer && m.peer.controller));
+      $('btnConnect').textContent = 'Deconnecter';
+      log('joined ' + m.roomId);
+    } else if (m.type === 'peer_status') {
+      setPeer(Boolean(m.controller));
+    } else if (m.type === 'stream_start') {
+      currentRequest = m.requestId;
+      log('stream_start ' + m.requestId);
+    } else if (m.type === 'audio_chunk') {
+      if (m.requestId === currentRequest) enqueue(m.mime, m.data);
+    } else if (m.type === 'stream_end') {
+      log('stream_end ' + m.requestId + ' (' + m.chunks + ' chunks)');
+    } else if (m.type === 'stop') {
+      flush();
+      log('stop — lecture coupee');
+    } else if (m.type === 'error') {
+      log('erreur: ' + m.message);
+      if (m.message === 'bad_token') setStatus('Jeton refuse', 'err');
+    }
+  };
+  ws.onclose = () => {
+    joined = false;
+    setPeer(false);
+    $('btnConnect').textContent = 'Connecter';
+    if (manualClose) { setStatus('Deconnecte'); return; }
+    retry += 1;
+    const delay = Math.min(10000, 800 * retry);
+    setStatus('Reconnexion dans ' + Math.round(delay / 1000) + 's...', 'err');
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, delay);
+  };
+  ws.onerror = () => log('erreur reseau');
+}
+
+$('btnConnect').onclick = () => {
+  store.set('wsUrl', $('wsUrl').value.trim());
+  store.set('roomId', $('roomId').value.trim());
+  store.set('token', $('token').value.trim());
+  if (joined) {
+    manualClose = true;
+    clearTimeout(retryTimer);
+    ws && ws.close();
+    return;
+  }
+  connect();
+};
+
+setInterval(() => {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' }));
+}, 25000);
+</script>
+</body>
+</html>
